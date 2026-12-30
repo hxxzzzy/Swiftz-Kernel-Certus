@@ -1,256 +1,364 @@
-# Swiftz Kernel - certus (Redmi 6)
-# Credits: Cal (hxxzzzy), Claude, Gemini, ReSukiSU/BakaSU, kdrag0n
-name: Build Swiftz Kernel+SUSFS(certus, 4.9.337)
-run-name: Swiftz certus 4.9.337 (${{ inputs.variant }})
-on:
-  workflow_dispatch:
-    inputs:
-      variant:
-        description: "Build variant (debug = records crash logs, quiet = minimal logging)"
-        type: choice
-        options: [debug, quiet]
-        default: quiet
+#!/usr/bin/env python3
+"""SUSFS port para sa Swiftz (branch: SUSFS) — build-time lang, isang script.
 
-env:
-  DEFCONFIG: certus_defconfig
-  KSU_SETUP_URL: https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh
-  KSU_REF: ""
+Patakbuhin sa root ng kernel tree:  python3 .github/apply_susfs.py
 
-jobs:
-  build:
-    runs-on: ubuntu-22.04
+Ginagawa nito (lahat sa build tree, walang naka-commit na edit):
+  1. Defconfig: CONFIG_KSU_MANUAL_HOOK -> off, dagdag CONFIG_KSU_SUSFS=y
+     at ang mga feature flag.
+  2. Binubura ang lumang CONFIG_KSU block na inilagay ng apply_hooks.py sa
+     7 patched files bago i-apply ang SUSFS patch.
+  3. Dinodownload ang SUSFS 4.9-v2 (pinned commit) at ina-apply ang patch.
+  4. Post-fix:
+     - ksu_su_compat_enabled -> static_key_true (BakaSU uses static key).
+     - fs/proc/cmdline.c: written clean with the SUSFS cmdline spoof hook.
+     - fs/susfs.c + include/linux/susfs.h: no-op stubs and prototypes for
+       the two app-string parsers BakaSU throne_tracker.c calls.
+  5. Kung may reject: listahan + exit 1.
+"""
+import re
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
 
-    steps:
-      - name: Checkout 4.9.337 OSS Kernel
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 10
+DEFCONFIG = Path("arch/arm64/configs/certus_defconfig")
+WORKFLOW = Path(".github/workflows/compare.yml")
 
-      - name: Install Build Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex git libssl-dev libelf-dev python3 device-tree-compiler zip unzip wget
+SUSFS_MIRROR = "https://raw.githubusercontent.com/wxx9248/susfs4ksu"
+SUSFS_COMMIT = "71345ded5af28f55d76ebcdc7a9df9cea56111e1"
 
-      - name: Setup Proton Clang
-        run: |
-          git clone --depth=1 https://github.com/kdrag0n/proton-clang "$HOME/proton-clang"
-          echo "$HOME/proton-clang/bin" >> "$GITHUB_PATH"
-          
-      - name: Install python2 (needed by drvgen/dtsi generation)
-        run: |
-          sudo add-apt-repository -y ppa:deadsnakes/ppa
-          sudo apt-get update
-          sudo apt-get install -y python2.7
-          sudo ln -sf /usr/bin/python2.7 /usr/bin/python2
-          python2 --version
+FILES = [
+    ("kernel_patches/fs/susfs.c", "fs/susfs.c"),
+    ("kernel_patches/include/linux/susfs.h", "include/linux/susfs.h"),
+    ("kernel_patches/include/linux/susfs_def.h", "include/linux/susfs_def.h"),
+]
+PATCH_REMOTE = "kernel_patches/50_add_susfs_in_kernel-4.9.patch"
 
-      - name: ram_console old-bootloader fix
-        run: python3 .github/apply_ramconsole_fix.py
+HOOK_FILES = [
+    "fs/exec.c", "fs/open.c", "fs/stat.c", "fs/read_write.c",
+    "kernel/sys.c", "kernel/reboot.c", "drivers/input/input.c",
+]
 
-      - name: pstore window fix (crash log survives reboot)
-        run: python3 .github/apply_pstore_fix.py
+MARK = "# --- Swiftz: SUSFS ---"
+BLOCK = MARK + """
+CONFIG_KSU_SUSFS=y
+CONFIG_KSU_SUSFS_SUS_PATH=y
+CONFIG_KSU_SUSFS_SUS_MOUNT=y
+CONFIG_KSU_SUSFS_SUS_KSTAT=y
+CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+CONFIG_KSU_SUSFS_ENABLE_LOG=y
+CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+CONFIG_KSU_SUSFS_SUS_MAP=y
+CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+"""
 
-      - name: PCM memset fix
-        run: python3 .github/apply_pcm_fix.py
-          
-      - name: Patch 4.9.337 for ALPS Vendor 0.4
-        run: |
-          # 1. Remove OSS-only CMDLINE filter & mismatched GPU/RAM_CONSOLE configs
-          TARGET="arch/arm64/configs/certus_defconfig"
-          sed -i '/CONFIG_CMDLINE/d' "$TARGET"
-          sed -i '/CONFIG_MTK_RAM_CONSOLE/d' "$TARGET"
-          sed -i '/CONFIG_PSTORE_/d' "$TARGET"
+CMDLINE_C = """#include <linux/fs.h>
+#include <linux/init.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/jump_label.h>
 
-          # 2. Append working ALPS CMDLINE, GPU m1.9, and Pstore addresses
-          cat << 'EOF' >> "$TARGET"
-          CONFIG_CMDLINE="console=tty0 console=ttyMT3,921600n1 root=/dev/ram vmalloc=496M slub_max_order=0 slub_debug=O "
-          CONFIG_MTK_RAM_CONSOLE=y
-          CONFIG_USERFAULTFD=y
-          CONFIG_MTK_RAM_CONSOLE_USING_SRAM=y
-          CONFIG_MTK_RAM_CONSOLE_SIZE=0x800          
-          CONFIG_MTK_RAM_CONSOLE_ADDR=0x0010DC00
-          CONFIG_MTK_RAM_CONSOLE_DRAM_SIZE=0x10000
-          CONFIG_MTK_RAM_CONSOLE_DRAM_ADDR=0x47C80000
-          CONFIG_PSTORE=y
-          CONFIG_PSTORE_CONSOLE=y
-          CONFIG_PSTORE_PMSG=y
-          CONFIG_PSTORE_RAM=y
-          CONFIG_PSTORE_CONSOLE_SIZE=0x40000
-          CONFIG_PSTORE_PMSG_SIZE=0x10000
-          CONFIG_PSTORE_MEM_ADDR=0x47C90000
-          CONFIG_PSTORE_MEM_SIZE=0xe0000
-          CONFIG_KUSER_HELPERS=y
-          CONFIG_COMPAT_VDSO=y
-          CONFIG_CROSS_COMPILE_ARM32=""
-          CONFIG_ARM_ARCH_TIMER_VCT_ACCESS=y
-          CONFIG_ZRAM_DEFAULT_COMP_ALGORITHM="zstd"
-          CONFIG_MTK_DYNAMIC_FPS_FRAMEWORK_SUPPORT=y
-          CONFIG_MTK_GPU_VERSION="rgx doma m1.9ED4940716"
-          CONFIG_LEGACY_PTY_COUNT=16
-          CONFIG_USB=y
-          CONFIG_NEW_LEDS=y
-          CONFIG_LEDS_CLASS=y
-          CONFIG_LEDS_TRIGGERS=y
-          CONFIG_ANDROID_LOW_MEMORY_KILLER=y
-          CONFIG_EXFAT_FS=y
-          CONFIG_EXFAT_DISCARD=y
-          CONFIG_EXFAT_DEFAULT_CODEPAGE=437
-          CONFIG_EXFAT_DEFAULT_IOCHARSET="utf8"
-          CONFIG_F2FS_CHECK_FS=y
-          CONFIG_F2FS_IO_TRACE=y
-          CONFIG_F2FS_FAULT_INJECTION=y
-          CONFIG_NTFS_FS=y
-          CONFIG_EROFS_FS=y
-          CONFIG_EROFS_FS_PCPU_KTHREAD=y
-          CONFIG_EROFS_FS_PCPU_KTHREAD_HIPRI=y
-          CONFIG_PANIC_TIMEOUT=1
-          CONFIG_KSU=y
-          CONFIG_KSU_MANUAL_HOOK=y
-          # CONFIG_KPROBES is not set
-          EOF
-          
-      - name: Module force-load + ION fix
-        run: python3 .github/apply_module_ion_fix.py
+#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;
+extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
+#endif
 
-      - name: Remove old KSU hooks and add BakaSU manual hooks
-        run: |
-          python3 .github/apply_hooks.py
-          
-      - name: I/O scheduler + GPU DVFS responsiveness tweaks
-        run: |
-          python3 .github/apply_perf_tweaks.py
+static int cmdline_proc_show(struct seq_file *m, void *v)
+{
+#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+\tif (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
+\t\tsusfs_spoof_cmdline_or_bootconfig(m);
+\t\treturn 0;
+\t}
+#endif
+\tseq_printf(m, "%s\\n", saved_command_line);
+\treturn 0;
+}
 
-      - name: List any leftover KSU lines (info only)
-        run: |
-          grep -rIn "ksu_\|CONFIG_KSU" fs kernel drivers/input security include || true
+static int cmdline_proc_open(struct inode *inode, struct file *file)
+{
+\treturn single_open(file, cmdline_proc_show, NULL);
+}
 
-      - name: Integrate ReSukiSU
-        run: |
-          curl -LSs "$KSU_SETUP_URL" | bash -s -- $KSU_REF
+static const struct file_operations cmdline_proc_fops = {
+\t.open\t\t= cmdline_proc_open,
+\t.read\t\t= seq_read,
+\t.llseek\t\t= seq_lseek,
+\t.release\t= single_release,
+};
 
-      - name: Disable BakaSU preinit (needs CLANG_FLAGS this non-GKI tree doesn't export)
-        run: |
-          # preinit_runner.mk always tries to cross-compile and link a tiny
-          # standalone ELF ("runner.elf") using $(CLANG_FLAGS), a variable
-          # only GKI-style kernels define. On this vendor 4.9 tree it's
-          # empty, so clang falls back to the host target (x86_64) and the
-          # aarch64 linker then rejects the object ("Relocations in generic
-          # ELF (EM: 62)"). Preinit is an optional extra (hides the root
-          # hook at early init); it's not needed for su/root to work, so we
-          # replace the fragment with its own "disabled" branch instead of
-          # debugging the cross-compile.
-          F=drivers/kernelsu/tools/code_generation/preinit_runner/preinit_runner.mk
-          test -f "$F"
-          cat > "$F" <<'EOF'
-          # Preinit explicitly disabled: this non-GKI tree has no CLANG_FLAGS
-          # wired up for the preinit runner's standalone cross-compile step.
-          $(warning -- BakaSU: preinit disabled by build patch (no CLANG_FLAGS on this tree))
-          ccflags-y += -DKSU_NO_PREINIT
-          EOF
-          cat "$F"
+static int __init proc_cmdline_init(void)
+{
+\tproc_create("cmdline", 0, NULL, &cmdline_proc_fops);
+\treturn 0;
+}
+fs_initcall(proc_cmdline_init);
+"""
 
-      - name: Enable KernelSU options in defconfig
-        run: |
-          cat >> arch/arm64/configs/$DEFCONFIG <<'EOF'
-          CONFIG_KSU=y
-          # SUSFS is OFF for now (Cal is holding off on compiling it) -- using
-          # plain CONFIG_KSU_MANUAL_HOOK instead of CONFIG_KSU_SUSFS, since
-          # the call-site hooks apply_hooks.py inserts are plain
-          # ksu_handle_*()/ksu_sys_read_hook style, not SUSFS-flavored ones.
-          # When SUSFS integration comes back later, this flips back to
-          # CONFIG_KSU_SUSFS=y + the CONFIG_KSU_SUSFS_* feature flags, same
-          # as before.
-          CONFIG_KSU_MANUAL_HOOK=y
-          CONFIG_KALLSYMS=y
-          CONFIG_KALLSYMS_ALL=y
-          CONFIG_LOCALVERSION="-Swiftz-certus"
-          CONFIG_KSU_FULL_NAME_FORMAT="Swiftz-%KSU_VERSION%-%COMMIT_SHA%"
-          EOF
+BAKA_STUBS = """
+/* --- Swiftz: BakaSU compatibility stubs ---
+ * BakaSU throne_tracker.c calls these app-string parsers. They exist
+ * upstream only after the 4.9 backport, so on 4.9 v2.3.0 they are no-ops.
+ */
+void susfs_parse_priority_app_strings(void) { }
+void susfs_parse_sus_path_app_strings(void) { }
+"""
 
-      - name: Layout fix for old vendor modules (no TIMER_STATS/MEMCG, PSI kept for lmkd)
-        run: |
-          T="arch/arm64/configs/$DEFCONFIG"
-          sed -i '/CONFIG_TIMER_STATS/d;/CONFIG_MEMCG/d;/CONFIG_PSI/d' "$T"
-          cat >> "$T" <<'EOF'
-          # CONFIG_TIMER_STATS is not set
-          # CONFIG_MEMCG is not set
-          # CONFIG_MEMCG_SWAP is not set
-          CONFIG_PSI=y
-          EOF
-          grep -n "TIMER_STATS\|MEMCG\|CONFIG_PSI" "$T"
-
-      - name: Variant config (${{ inputs.variant }})
-        run: |
-          T="arch/arm64/configs/$DEFCONFIG"
-          sed -i '/CONFIG_LOG_BUF_SHIFT/d;/CONFIG_CONSOLE_LOGLEVEL/d;/CONFIG_MESSAGE_LOGLEVEL/d;/CONFIG_DYNAMIC_DEBUG/d;/CONFIG_PANIC_ON_OOPS/d' "$T"
-          if [ "${{ inputs.variant }}" = "quiet" ]; then
-            python3 .github/apply_quiet.py
-            cat >> "$T" <<'EOF'
-          CONFIG_LOG_BUF_SHIFT=17
-          CONFIG_CONSOLE_LOGLEVEL_DEFAULT=3
-          CONFIG_MESSAGE_LOGLEVEL_DEFAULT=3
-          CONFIG_DYNAMIC_DEBUG=y
-          # CONFIG_PANIC_ON_OOPS is not set
-          EOF
-          else
-            cat >> "$T" <<'EOF'
-          CONFIG_LOG_BUF_SHIFT=19
-          CONFIG_DYNAMIC_DEBUG=y
-          CONFIG_PANIC_ON_OOPS=y
-          EOF
-          fi
-          grep -n "LOG_BUF_SHIFT\|LOGLEVEL\|DYNAMIC_DEBUG\|PANIC_ON_OOPS" "$T"
-          
-      - name: Quick wins
-        run: python3 .github/apply_quickwins.py
-        
-      - name: Port SUSFS
-        run: python3 .github/apply_susfs.py
-
-      - name: Build kernel
-        run: |
-          set -o pipefail
-          export ARCH=arm64
-          export SUBARCH=arm64
-          clang --version | head -n 1
-          MAKE_ARGS="O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
-          make $MAKE_ARGS $DEFCONFIG 2>&1 | tee defconfig.log
-          make $MAKE_ARGS -j"$(nproc)" 2>&1 | tee build.log
-
-      - name: Verify quick-win config
-        run: |
-            for k in TUN SQUASHFS SQUASHFS_XZ XZ_DEC CRYPTO_ZSTD ZRAM_WRITEBACK \
-            SECCOMP NETFILTER NETFILTER_XTABLES NF_CONNTRACK IP_NF_IPTABLES \
-            IP_NF_MANGLE NETFILTER_XT_TARGET_TPROXY NETFILTER_XT_MATCH_SOCKET \
-            NET_SCHED NET_SCH_FQ TCP_CONG_BBR NET_SCH_FQ_CODEL; do
-            grep -q "^CONFIG_$k=y" out/.config || { echo "FAIL: CONFIG_$k missing"; exit 1; }
-             done
-            echo "quick-win config OK"
-            
-      - name: Verify vendor-module compat config
-        run: |
-          set -e
-          for k in TIMER_STATS MEMCG; do
-            if grep -q "^CONFIG_$k=y" out/.config; then echo "FAIL: CONFIG_$k is still ON"; exit 1; fi
-          done
-          grep -q "^CONFIG_PSI=y" out/.config || { echo "FAIL: PSI missing"; exit 1; }
-          grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config || { echo "FAIL: MODULE_FORCE_LOAD missing"; exit 1; }
-          grep -q "^CONFIG_PSTORE_RAM=y" out/.config || { echo "FAIL: PSTORE_RAM missing"; exit 1; }
-          grep -q "^CONFIG_PSTORE_CONSOLE=y" out/.config || { echo "FAIL: PSTORE_CONSOLE missing"; exit 1; }
-          grep -q "^CONFIG_DYNAMIC_DEBUG=y" out/.config || { echo "FAIL: DYNAMIC_DEBUG missing (vendor modules need __dynamic_pr_debug)"; exit 1; }
-          echo "compat config OK"
-        
-      - name: Package Image.gz-dtb
-        run: |
-          ls -lh out/arch/arm64/boot/
-          mkdir -p release
-          cp out/arch/arm64/boot/Image.gz-dtb release/
-
-      - name: Upload Compiled Kernel
-        uses: actions/upload-artifact@v4
-        with:
-          name: swiftz-certus-4.9.337-${{ inputs.variant }}
-          path: release/*
+BAKA_PROTOS = """
+/* --- Swiftz: BakaSU app-string parsers (no-op on 4.9) --- */
+void susfs_parse_priority_app_strings(void);
+void susfs_parse_sus_path_app_strings(void);
+"""
 
 
-          
+def fail(msg):
+    print("SUSFS FAILED: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def download(rel):
+    url = f"{SUSFS_MIRROR}/{SUSFS_COMMIT}/{rel}"
+    print("download:", url)
+    with urllib.request.urlopen(url, timeout=120) as r:
+        return r.read()
+
+
+def fetch_sources():
+    for rel, local in FILES:
+        data = download(rel)
+        target = Path(local)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        print("copied:", local, len(data), "bytes")
+    p = download(PATCH_REMOTE)
+    pfile = Path("/tmp/susfs.patch")
+    pfile.write_bytes(p)
+    print("patch saved:", pfile, len(p), "bytes")
+    return pfile
+
+
+def patch_defconfig():
+    s = DEFCONFIG.read_text()
+    s = s.replace("CONFIG_KSU_MANUAL_HOOK=y",
+                  "# CONFIG_KSU_MANUAL_HOOK is not set")
+    if MARK in s:
+        s = s[:s.index(MARK)].rstrip() + "\n"
+    s = s.rstrip() + "\n\n" + BLOCK
+    DEFCONFIG.write_text(s)
+    print("defconfig: KSU_SUSFS=y, KSU_MANUAL_HOOK off")
+
+
+def is_ksu_if_line(l):
+    s = l.strip()
+    if not s.startswith("#"):
+        return False
+    s = s[1:].strip()
+    if not (s.startswith("ifdef") or s.startswith("ifndef") or s.startswith("if")):
+        return False
+    if s.startswith("ifdef "):
+        tok = s[6:].strip()
+    elif s.startswith("ifndef "):
+        tok = s[7:].strip()
+    else:
+        tok = s[2:].strip()
+        tok = tok.lstrip("!").strip()
+        if tok.startswith("defined"):
+            tok = tok[7:].strip()
+        tok = tok.lstrip("(").strip()
+    return tok.startswith("CONFIG_KSU")
+
+
+def is_any_if_line(l):
+    s = l.strip()
+    if not s.startswith("#"):
+        return False
+    s = s[1:].strip()
+    return (s.startswith("ifdef ") or s.startswith("ifndef ")
+            or s.startswith("if ") or s.startswith("if(")
+            or s == "if")
+
+
+def is_endif_line(l):
+    s = l.strip()
+    return s.startswith("#") and s[1:].strip().startswith("endif")
+
+
+def strip_ksu_blocks(s):
+    lines = s.splitlines(True)
+    out = []
+    i = 0
+    removed = 0
+    while i < len(lines):
+        l = lines[i]
+        if is_ksu_if_line(l):
+            depth = 0
+            while i < len(lines):
+                if is_any_if_line(lines[i]):
+                    depth += 1
+                elif is_endif_line(lines[i]):
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+            removed += 1
+            continue
+        out.append(l)
+        i += 1
+    return "".join(out), removed
+
+
+def cleanup_apply_hooks_blocks():
+    for fname in HOOK_FILES:
+        p = Path(fname)
+        if not p.exists():
+            print("cleanup: missing", fname)
+            continue
+        s = p.read_text()
+        if "CONFIG_KSU" not in s:
+            print("cleanup: clean", fname)
+            continue
+        clean, n = strip_ksu_blocks(s)
+        if "CONFIG_KSU" in clean:
+            fail("old KSU blocks still in %s after cleanup" % fname)
+        if clean != s:
+            p.write_text(clean)
+        print("cleanup: %s removed %d old KSU block(s)" % (fname, n))
+
+
+def fixup_namei_pre():
+    p = Path("fs/namei.c")
+    if not p.exists():
+        print("namei: missing, skipped")
+        return
+    s = p.read_text()
+    if "CONFIG_KSU_SUSFS" in s:
+        print("namei: SUSFS already present")
+        return
+    if "CREATE_TRACE_POINTS" in s:
+        print("namei: tracepoint block present, no fixup")
+        return
+    anchor = "#include <linux/namei.h>"
+    if anchor not in s:
+        print("namei: anchor not found; patch rejects will show what to fix")
+        return
+    add = "\n#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n"
+    s = s.replace(anchor, anchor + add, 1)
+    p.write_text(s)
+    print("namei: susfs_def include inserted (no tracepoint block)")
+
+
+def apply_patch(pfile):
+    cmd = ["patch", "-p1", "--forward", "--fuzz=3",
+           "--no-backup-if-mismatch", "-i", str(pfile)]
+    print("running:", " ".join(cmd))
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    out = (r.stdout or "") + (r.stderr or "")
+    rejects = []
+    for line in out.splitlines():
+        if any(k in line for k in ("FAILED", "Reversed", "can't find file", "Hunk #")):
+            if "succeeded" not in line:
+                rejects.append(line.strip())
+    rej_files = sorted(str(x) for x in Path(".").rglob("*.rej"))
+    if rej_files:
+        rejects += rej_files
+    print("--- patch output (tail) ---")
+    print(out[-4000:])
+    if rejects:
+        print("--- PATCH REJECTS (%d) ---" % len(rejects))
+        for l in rejects:
+            print("  " + l)
+        fail("may reject ang patch — ipadala ang listahan para ma-fix")
+    print("patch applied cleanly")
+
+
+def fixup_su_compat_key():
+    changed = False
+    for fname in ("fs/exec.c", "fs/open.c", "fs/stat.c"):
+        p = Path(fname)
+        if not p.exists():
+            continue
+        s = p.read_text()
+        if "extern bool ksu_su_compat_enabled" not in s:
+            continue
+        s = s.replace(
+            "extern bool ksu_su_compat_enabled __read_mostly;",
+            "#include <linux/jump_label.h>\n"
+            "extern struct static_key_true ksu_su_compat_enabled;",
+        )
+        s = s.replace(
+            "if (ksu_su_compat_enabled) {",
+            "if (static_branch_unlikely(&ksu_su_compat_enabled)) {",
+        )
+        p.write_text(s)
+        print("su_compat static_key fixed:", fname)
+        changed = True
+    if not changed:
+        print("su_compat static_key: nothing to change")
+
+
+def fixup_cmdline():
+    p = Path("fs/proc/cmdline.c")
+    if not p.exists():
+        print("cmdline: missing, skipped")
+        return
+    p.write_text(CMDLINE_C)
+    print("cmdline: rewritten clean with SUSFS cmdline spoof hook")
+
+
+def add_baka_stubs():
+    p = Path("fs/susfs.c")
+    if p.exists():
+        s = p.read_text()
+        if "susfs_parse_priority_app_strings" in s:
+            print("susfs.c: baka stubs already present")
+        else:
+            p.write_text(s.rstrip() + "\n" + BAKA_STUBS)
+            print("susfs.c: BakaSU app-string parser stubs added")
+    else:
+        print("susfs.c: missing, skipped")
+    h = Path("include/linux/susfs.h")
+    if h.exists():
+        t = h.read_text()
+        if "susfs_parse_priority_app_strings" in t:
+            print("susfs.h: baka prototypes already present")
+        else:
+            idx = t.rfind("#endif")
+            if idx >= 0:
+                t = t[:idx] + BAKA_PROTOS + "\n" + t[idx:]
+            else:
+                t = t.rstrip() + "\n" + BAKA_PROTOS
+            h.write_text(t)
+            print("susfs.h: BakaSU app-string parser prototypes added")
+    else:
+        print("susfs.h: missing, skipped")
+
+
+def fixup_workflow():
+    if not WORKFLOW.exists():
+        return
+    try:
+        s = WORKFLOW.read_text()
+    except OSError:
+        return
+    if "CONFIG_KSU_MANUAL_HOOK=y" in s:
+        s = s.replace("CONFIG_KSU_MANUAL_HOOK=y", "CONFIG_KSU_SUSFS=y")
+        WORKFLOW.write_text(s)
+        print("workflow file updated (for future runs)")
+
+
+if __name__ == "__main__":
+    if not DEFCONFIG.exists():
+        fail("patakbuhin sa root ng kernel tree (walang %s)" % DEFCONFIG)
+    fixup_workflow()
+    patch_defconfig()
+    cleanup_apply_hooks_blocks()
+    fixup_namei_pre()
+    pfile = fetch_sources()
+    apply_patch(pfile)
+    fixup_su_compat_key()
+    fixup_cmdline()
+    add_baka_stubs()
+    print("ALL SUSFS STEPS APPLIED")
