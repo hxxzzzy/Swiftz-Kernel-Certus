@@ -211,9 +211,6 @@ jobs:
              done
             echo "quick-win config OK"
 
-      - name: Quick wins
-        run: python3 .github/apply_quickwins.py
-
       - name: Port SUSFS
         run: python3 .github/apply_susfs.py
 
@@ -226,6 +223,9 @@ jobs:
           MAKE_ARGS="O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
           make $MAKE_ARGS $DEFCONFIG 2>&1 | tee defconfig.log
           make $MAKE_ARGS -j"$(nproc)" 2>&1 | tee build.log
+
+      - name: Quick wins
+        run: python3 .github/apply_quickwins.py
 
       - name: Verify vendor-module compat config
         run: |
