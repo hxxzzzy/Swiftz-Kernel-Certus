@@ -1,6 +1,6 @@
 # Swiftz Kernel - certus (Redmi 6)
 # Credits: Cal (hxxzzzy), Claude, Gemini, ReSukiSU/BakaSU, kdrag0n
-name: Build Swiftz Kernel (certus, 4.9.337)
+name: Build Swiftz Kernel+SUSFS(certus, 4.9.337)
 run-name: Swiftz certus 4.9.337 (${{ inputs.variant }})
 on:
   workflow_dispatch:
@@ -200,17 +200,10 @@ jobs:
           EOF
           fi
           grep -n "LOG_BUF_SHIFT\|LOGLEVEL\|DYNAMIC_DEBUG\|PANIC_ON_OOPS" "$T"
-
-      - name: Verify quick-win config
-        run: |
-            for k in TUN SQUASHFS SQUASHFS_XZ XZ_DEC CRYPTO_ZSTD ZRAM_WRITEBACK \
-            SECCOMP NETFILTER NETFILTER_XTABLES NF_CONNTRACK IP_NF_IPTABLES \
-            IP_NF_MANGLE NETFILTER_XT_TARGET_TPROXY NETFILTER_XT_MATCH_SOCKET \
-            NET_SCHED NET_SCH_FQ TCP_CONG_BBR NET_SCH_FQ_CODEL; do
-            grep -q "^CONFIG_$k=y" out/.config || { echo "FAIL: CONFIG_$k missing"; exit 1; }
-             done
-            echo "quick-win config OK"
-
+          
+      - name: Quick wins
+        run: python3 .github/apply_quickwins.py
+        
       - name: Port SUSFS
         run: python3 .github/apply_susfs.py
 
@@ -224,9 +217,16 @@ jobs:
           make $MAKE_ARGS $DEFCONFIG 2>&1 | tee defconfig.log
           make $MAKE_ARGS -j"$(nproc)" 2>&1 | tee build.log
 
-      - name: Quick wins
-        run: python3 .github/apply_quickwins.py
-
+      - name: Verify quick-win config
+        run: |
+            for k in TUN SQUASHFS SQUASHFS_XZ XZ_DEC CRYPTO_ZSTD ZRAM_WRITEBACK \
+            SECCOMP NETFILTER NETFILTER_XTABLES NF_CONNTRACK IP_NF_IPTABLES \
+            IP_NF_MANGLE NETFILTER_XT_TARGET_TPROXY NETFILTER_XT_MATCH_SOCKET \
+            NET_SCHED NET_SCH_FQ TCP_CONG_BBR NET_SCH_FQ_CODEL; do
+            grep -q "^CONFIG_$k=y" out/.config || { echo "FAIL: CONFIG_$k missing"; exit 1; }
+             done
+            echo "quick-win config OK"
+            
       - name: Verify vendor-module compat config
         run: |
           set -e
