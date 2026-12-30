@@ -214,6 +214,9 @@ jobs:
       - name: Quick wins
         run: python3 .github/apply_quickwins.py
 
+      - name: Port SUSFS
+        run: python3 .github/apply_susfs.py
+
       - name: Build kernel
         run: |
           set -o pipefail
