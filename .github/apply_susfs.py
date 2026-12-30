@@ -4,20 +4,22 @@
 Patakbuhin sa root ng kernel tree:  python3 .github/apply_susfs.py
 
 Ginagawa nito (walang naka-commit na edit, lahat sa build tree):
-  1. Defconfig: CONFIG_KSU_MANUAL_HOOK=y -> off, dagdag ang
-     CONFIG_KSU_SUSFS=y + mga feature flag.
-  2. Inaalis ang mga lumang KSU block na inilagay ng apply_hooks.py (kung
-     tumakbo yun bago ito) sa 7 file na kino-patch din ng SUSFS.
-  3. Dinodownload ang SUSFS 4.9-v2 (pinned commit) mula sa mirror:
-       fs/susfs.c, include/linux/susfs.h, susfs_def.h
-     at ang 50_add_susfs_in_kernel-4.9.patch
-  4. Ina-apply ang patch: patch -p1 --forward --fuzz=3
-  5. Post-fix para sa BakaSU:
+  1. Defconfig: CONFIG_KSU_MANUAL_HOOK=y -> off, dagdag ang CONFIG_KSU_SUSFS=y
+     + mga feature flag.
+  2. Binubura ang lumang CONFIG_KSU block na inilagay ng apply_hooks.py sa
+     7 patched files bago i-apply ang SUSFS patch.
+  3. Dinodownload ang SUSFS 4.9-v2 (pinned commit) at ina-apply ang patch:
+     patch -p1 --forward --fuzz=3
+  4. Post-fix para sa Swiftz tree + BakaSU:
      - ksu_su_compat_enabled -> static_key_true + static_branch_unlikely
        sa fs/exec.c, fs/open.c, fs/stat.c
-     - fs/namei.c: kung wala ang tracepoint block, naka-insert na ang
-       susfs_def include.
-  6. Kung may reject: ilalabas ang listahan at mag-eexit 1.
+     - fs/proc/cmdline.c: ang vendor file ay iba sa expected; isinusulat
+       muli nang malinis na may tamang SUSFS_SPOOF_CMDLINE hook
+     - fs/susfs.c: idinadagdag ang no-op stubs ng
+       susfs_parse_priority_app_strings() at
+       susfs_parse_sus_path_app_strings() na tinatawag ng BakaSU
+       throne_tracker.c (wala pa sa v2.3.0 4.9 backport)
+  5. Kung may reject sa patch: ilalabas ang listahan at mag-eexit 1.
 """
 import re
 import subprocess
@@ -55,6 +57,59 @@ CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
 CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
 CONFIG_KSU_SUSFS_SUS_MAP=y
 CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+"""
+
+CMDLINE_C = r'''#include <linux/fs.h>
+#include <linux/init.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+
+#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;
+extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
+#endif
+
+static int cmdline_proc_show(struct seq_file *m, void *v)
+{
+#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+	if (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
+		susfs_spoof_cmdline_or_bootconfig(m);
+		return 0;
+	}
+#endif
+	seq_printf(m, "%s\n", saved_command_line);
+	return 0;
+}
+
+static int cmdline_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, cmdline_proc_show, NULL);
+}
+
+static const struct file_operations cmdline_proc_fops = {
+	.open		= cmdline_proc_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int __init proc_cmdline_init(void)
+{
+	proc_create("cmdline", 0, NULL, &cmdline_proc_fops);
+	return 0;
+}
+fs_initcall(proc_cmdline_init);
+'''
+
+BAKA_STUBS = """
+/* --- Swiftz: BakaSU compatibility stubs ---
+ * BakaSU's throne_tracker.c calls these UID-filter app-string parsers.
+ * They arrived in SILFS upstream after the 4.9 backport (v2.3.0), so on
+ * 4.9 they are no-ops. The sus path / priority uid filter still works
+ * for the per-uid bitmap path without app package names.
+ */
+void susfs_parse_priority_app_strings(void) { }
+void susfs_parse_sus_path_app_strings(void) { }
 """
 
 
@@ -96,7 +151,6 @@ def patch_defconfig():
 
 
 def strip_ksu_blocks(s):
-    """Remove preprocessor blocks inserted by apply_hooks.py (CONFIG_KSU*)."""
     lines = s.splitlines(True)
     out = []
     i = 0
@@ -104,15 +158,15 @@ def strip_ksu_blocks(s):
     while i < len(lines):
         l = lines[i]
         is_ksu_if = (
-            re.match(r'^[ \t]*#[ \t]*(?:ifdef|ifndef)[ \t]+CONFIG_KSU\w*', l)
-            or re.match(r'^[ \t]*#[ \t]*if[ \t]+(?:defined\()?CONFIG_KSU\w*', l)
+            re.match(r'^[ \\t]*#[ \\t]*(?:ifdef|ifndef)[ \\t]+CONFIG_KSU\\w*', l)
+            or re.match(r'^[ \\t]*#[ \\t]*if[ \\t]+(?:defined\\()?CONFIG_KSU\\w*', l)
         )
         if is_ksu_if:
             depth = 0
             while i < len(lines):
-                if re.match(r'^[ \t]*#[ \t]*if', lines[i]):
+                if re.match(r'^[ \\t]*#[ \\t]*if', lines[i]):
                     depth += 1
-                elif re.match(r'^[ \t]*#[ \t]*endif', lines[i]):
+                elif re.match(r'^[ \\t]*#[ \\t]*endif', lines[i]):
                     depth -= 1
                     if depth == 0:
                         i += 1
@@ -159,9 +213,9 @@ def fixup_namei_pre():
     if anchor not in s:
         print("namei: anchor not found; patch rejects will show what to fix")
         return
-    add = ("\n#ifdef CONFIG_KSU_SUSFS\n"
-           "#include <linux/susfs_def.h>\n"
-           "#endif\n")
+    add = ("\\n#ifdef CONFIG_KSU_SUSFS\\n"
+           "#include <linux/susfs_def.h>\\n"
+           "#endif\\n")
     s = s.replace(anchor, anchor + add, 1)
     p.write_text(s)
     print("namei: susfs_def include inserted (no tracepoint block)")
@@ -202,7 +256,7 @@ def fixup_su_compat_key():
             continue
         s = s.replace(
             "extern bool ksu_su_compat_enabled __read_mostly;",
-            "#include <linux/jump_label.h>\n"
+            "#include <linux/jump_label.h>\\n"
             "extern struct static_key_true ksu_su_compat_enabled;",
         )
         s = s.replace(
@@ -214,6 +268,31 @@ def fixup_su_compat_key():
         changed = True
     if not changed:
         print("su_compat static_key: nothing to change")
+
+
+def fixup_cmdline():
+    """Vendor cmdline.c is much simpler than the upstream one the patch
+    expects; fuzz landed the hunk in the wrong place. Write a clean file."""
+    p = Path("fs/proc/cmdline.c")
+    if not p.exists():
+        print("cmdline: missing, skipped")
+        return
+    p.write_text(CMDLINE_C)
+    print("cmdline: rewritten clean with SUSFS cmdline spoof hook")
+
+
+def add_baka_stubs():
+    p = Path("fs/susfs.c")
+    if not p.exists():
+        print("susfs.c: missing, skipped")
+        return
+    s = p.read_text()
+    if "susfs_parse_priority_app_strings" in s:
+        print("susfs.c: baka stubs already present")
+        return
+    s = s.rstrip() + "\\n" + BAKA_STUBS
+    p.write_text(s)
+    print("susfs.c: BakaSU app-string parser stubs added")
 
 
 def fixup_workflow():
@@ -239,4 +318,6 @@ if __name__ == "__main__":
     pfile = fetch_sources()
     apply_patch(pfile)
     fixup_su_compat_key()
+    fixup_cmdline()
+    add_baka_stubs()
     print("ALL SUSFS STEPS APPLIED")
