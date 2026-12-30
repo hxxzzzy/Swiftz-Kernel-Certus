@@ -4,25 +4,20 @@
 Patakbuhin sa root ng kernel tree:  python3 .github/apply_susfs.py
 
 Ginagawa nito (walang naka-commit na edit, lahat sa build tree):
-  1. Defconfig: CONFIG_KSU_MANUAL_HOOK=y -> "# CONFIG_KSU_MANUAL_HOOK is not set"
-     at idagdag ang CONFIG_KSU_SUSFS=y + mga feature flag.
-  2. Dinodownload ang SUSFS 4.9 (v2, pinned commit) mula sa GitHub mirror:
-     fs/susfs.c, include/linux/susfs.h, include/linux/susfs_def.h,
+  1. Defconfig: CONFIG_KSU_MANUAL_HOOK=y -> off, dagdag ang
+     CONFIG_KSU_SUSFS=y + mga feature flag.
+  2. Inaalis ang mga lumang KSU block na inilagay ng apply_hooks.py (kung
+     tumakbo yun bago ito) sa 7 file na kino-patch din ng SUSFS.
+  3. Dinodownload ang SUSFS 4.9-v2 (pinned commit) mula sa mirror:
+       fs/susfs.c, include/linux/susfs.h, susfs_def.h
      at ang 50_add_susfs_in_kernel-4.9.patch
-  3. Ina-apply ang patch (patch -p1 --forward --fuzz=3).
-  4. Post-fix para sa BakaSU:
-     - ksu_su_compat_enabled ay static_key sa >=4.3 (BakaSU), hindi bool.
-       Kaya ang patch na `extern bool` / `if (ksu_su_compat_enabled)` ay
-       ginagawang `extern struct static_key_true` at
-       `if (static_branch_unlikely(&ksu_su_compat_enabled))`.
-     - fs/namei.c: kung wala ang CREATE_TRACE_POINTS block sa vendor 4.9,
-       ini-insert ang susfs_def include sa tamang place bago mag-patch.
-  5. Workflow: palitan ang CONFIG_KSU_MANUAL_HOOK=y -> CONFIG_KSU_SUSFS=y,
-     at i-skip ang apply_hooks.py step (ang SUSFS patch na ang may call sites).
-  6. Kung may reject: ilalabas ang buong listahan at mag-eexit 1. Walang
-     silent failure.
-
-Hiwalay ito sa apply_quickwins.py (magkaibang marker sa defconfig).
+  4. Ina-apply ang patch: patch -p1 --forward --fuzz=3
+  5. Post-fix para sa BakaSU:
+     - ksu_su_compat_enabled -> static_key_true + static_branch_unlikely
+       sa fs/exec.c, fs/open.c, fs/stat.c
+     - fs/namei.c: kung wala ang tracepoint block, naka-insert na ang
+       susfs_def include.
+  6. Kung may reject: ilalabas ang listahan at mag-eexit 1.
 """
 import re
 import subprocess
@@ -32,7 +27,6 @@ from pathlib import Path
 
 DEFCONFIG = Path("arch/arm64/configs/certus_defconfig")
 WORKFLOW = Path(".github/workflows/compare.yml")
-HOOKS_STEP = "Remove old KSU hooks and add BakaSU manual hooks"
 
 SUSFS_MIRROR = "https://raw.githubusercontent.com/wxx9248/susfs4ksu"
 SUSFS_COMMIT = "71345ded5af28f55d76ebcdc7a9df9cea56111e1"
@@ -43,6 +37,11 @@ FILES = [
     ("kernel_patches/include/linux/susfs_def.h", "include/linux/susfs_def.h"),
 ]
 PATCH_REMOTE = "kernel_patches/50_add_susfs_in_kernel-4.9.patch"
+
+HOOK_FILES = [
+    "fs/exec.c", "fs/open.c", "fs/stat.c", "fs/read_write.c",
+    "kernel/sys.c", "kernel/reboot.c", "drivers/input/input.c",
+]
 
 MARK = "# --- Swiftz: SUSFS ---"
 BLOCK = MARK + """
@@ -87,8 +86,8 @@ def fetch_sources():
 
 def patch_defconfig():
     s = DEFCONFIG.read_text()
-    s = re.sub(r"^CONFIG_KSU_MANUAL_HOOK=y\s*$",
-               "# CONFIG_KSU_MANUAL_HOOK is not set", s, flags=re.M)
+    s = s.replace("CONFIG_KSU_MANUAL_HOOK=y",
+                  "# CONFIG_KSU_MANUAL_HOOK is not set")
     if MARK in s:
         s = s[:s.index(MARK)].rstrip() + "\n"
     s = s.rstrip() + "\n\n" + BLOCK
@@ -96,8 +95,55 @@ def patch_defconfig():
     print("defconfig: KSU_SUSFS=y, KSU_MANUAL_HOOK off")
 
 
+def strip_ksu_blocks(s):
+    """Remove preprocessor blocks inserted by apply_hooks.py (CONFIG_KSU*)."""
+    lines = s.splitlines(True)
+    out = []
+    i = 0
+    removed = 0
+    while i < len(lines):
+        l = lines[i]
+        is_ksu_if = (
+            re.match(r'^[ \t]*#[ \t]*(?:ifdef|ifndef)[ \t]+CONFIG_KSU\w*', l)
+            or re.match(r'^[ \t]*#[ \t]*if[ \t]+(?:defined\()?CONFIG_KSU\w*', l)
+        )
+        if is_ksu_if:
+            depth = 0
+            while i < len(lines):
+                if re.match(r'^[ \t]*#[ \t]*if', lines[i]):
+                    depth += 1
+                elif re.match(r'^[ \t]*#[ \t]*endif', lines[i]):
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+            removed += 1
+            continue
+        out.append(l)
+        i += 1
+    return "".join(out), removed
+
+
+def cleanup_apply_hooks_blocks():
+    for fname in HOOK_FILES:
+        p = Path(fname)
+        if not p.exists():
+            print("cleanup: missing", fname)
+            continue
+        s = p.read_text()
+        if "CONFIG_KSU" not in s:
+            print("cleanup: clean", fname)
+            continue
+        clean, n = strip_ksu_blocks(s)
+        if "CONFIG_KSU" in clean:
+            fail("old KSU blocks still in %s after cleanup" % fname)
+        if clean != s:
+            p.write_text(clean)
+        print("cleanup: %s removed %d old KSU block(s)" % (fname, n))
+
+
 def fixup_namei_pre():
-    """Vendor 4.9 namei.c may lack the tracepoint block the patch expects."""
     p = Path("fs/namei.c")
     if not p.exists():
         print("namei: missing, skipped")
@@ -135,22 +181,17 @@ def apply_patch(pfile):
     rej_files = sorted(str(x) for x in Path(".").rglob("*.rej"))
     if rej_files:
         rejects += rej_files
+    print("--- patch output (tail) ---")
+    print(out[-4000:])
     if rejects:
         print("--- PATCH REJECTS (%d) ---" % len(rejects))
         for l in rejects:
             print("  " + l)
-        print("--- PATCH OUTPUT TAIL ---")
-        print(out[-5000:])
         fail("may reject ang patch — ipadala ang listahan para ma-fix")
     print("patch applied cleanly")
 
 
 def fixup_su_compat_key():
-    """BakaSU on >=4.3 defines ksu_su_compat_enabled as static_key_true.
-
-    The 4.9-v2 patch was written for a SukiSU-Ultra variant where it is a
-    plain bool, so rewrite the declaration and the three checks.
-    """
     changed = False
     for fname in ("fs/exec.c", "fs/open.c", "fs/stat.c"):
         p = Path(fname)
@@ -177,22 +218,15 @@ def fixup_su_compat_key():
 
 def fixup_workflow():
     if not WORKFLOW.exists():
-        print("workflow: missing, skipped")
         return
-    s = WORKFLOW.read_text()
-    changed = False
+    try:
+        s = WORKFLOW.read_text()
+    except OSError:
+        return
     if "CONFIG_KSU_MANUAL_HOOK=y" in s:
         s = s.replace("CONFIG_KSU_MANUAL_HOOK=y", "CONFIG_KSU_SUSFS=y")
-        changed = True
-    if HOOKS_STEP in s:
-        s = re.sub(r"python3 \.github/apply_hooks\.py",
-                   "echo 'skip apply_hooks.py: SUSFS patch owns hooks'", s)
-        changed = True
-    if changed:
         WORKFLOW.write_text(s)
-        print("workflow: KSU_SUSFS=y, apply_hooks.py skipped")
-    else:
-        print("workflow: nothing to change")
+        print("workflow file updated (for future runs)")
 
 
 if __name__ == "__main__":
@@ -200,6 +234,7 @@ if __name__ == "__main__":
         fail("patakbuhin sa root ng kernel tree (walang %s)" % DEFCONFIG)
     fixup_workflow()
     patch_defconfig()
+    cleanup_apply_hooks_blocks()
     fixup_namei_pre()
     pfile = fetch_sources()
     apply_patch(pfile)
