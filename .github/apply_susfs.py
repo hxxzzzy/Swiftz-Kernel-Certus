@@ -11,9 +11,11 @@ Ginagawa nito (lahat sa build tree, walang naka-commit na edit):
   3. Dinodownload ang SUSFS 4.9-v2 (pinned commit) at ina-apply ang patch.
   4. Post-fix:
      - ksu_su_compat_enabled -> static_key_true (BakaSU uses static key).
-     - fs/proc/cmdline.c: written clean with the SUSFS cmdline spoof hook.
-     - fs/susfs.c + include/linux/susfs.h: no-op stubs and prototypes for
-       the two app-string parsers BakaSU throne_tracker.c calls.
+     - fs/proc/cmdline.c: vendor file is much simpler than the upstream
+       one the patch expects; written clean with the SUSFS hook.
+     - fs/susfs.c + include/linux/susfs.h + include/linux/susfs_def.h:
+       no-op stubs, prototypes and cmd ids for the BakaSU-only symbols
+       (app-string parsers, UID filter setters + their CMD_* defines).
   5. Kung may reject: listahan + exit 1.
 """
 import re
@@ -68,48 +70,59 @@ extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
 static int cmdline_proc_show(struct seq_file *m, void *v)
 {
 #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-\tif (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
-\t\tsusfs_spoof_cmdline_or_bootconfig(m);
-\t\treturn 0;
-\t}
+    if (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
+        susfs_spoof_cmdline_or_bootconfig(m);
+        return 0;
+    }
 #endif
-\tseq_printf(m, "%s\\n", saved_command_line);
-\treturn 0;
+    seq_printf(m, "%s\\n", saved_command_line);
+    return 0;
 }
 
 static int cmdline_proc_open(struct inode *inode, struct file *file)
 {
-\treturn single_open(file, cmdline_proc_show, NULL);
+    return single_open(file, cmdline_proc_show, NULL);
 }
 
 static const struct file_operations cmdline_proc_fops = {
-\t.open\t\t= cmdline_proc_open,
-\t.read\t\t= seq_read,
-\t.llseek\t\t= seq_lseek,
-\t.release\t= single_release,
+    .open       = cmdline_proc_open,
+    .read       = seq_read,
+    .llseek     = seq_lseek,
+    .release    = single_release,
 };
 
 static int __init proc_cmdline_init(void)
 {
-\tproc_create("cmdline", 0, NULL, &cmdline_proc_fops);
-\treturn 0;
+    proc_create("cmdline", 0, NULL, &cmdline_proc_fops);
+    return 0;
 }
 fs_initcall(proc_cmdline_init);
 """
 
 BAKA_STUBS = """
 /* --- Swiftz: BakaSU compatibility stubs ---
- * BakaSU throne_tracker.c calls these app-string parsers. They exist
- * upstream only after the 4.9 backport, so on 4.9 v2.3.0 they are no-ops.
+ * BakaSU (2026) calls newer SUSFS symbols: the two app-string parsers
+ * (throne_tracker.c) and the UID-filter setters (dispatch.c). They exist
+ * upstream only after the 4.9 backport (v2.3.0), so on 4.9 they are no-ops.
  */
 void susfs_parse_priority_app_strings(void) { }
 void susfs_parse_sus_path_app_strings(void) { }
+void susfs_set_sus_path_uid_filter(void __user **user_info) { }
+void susfs_set_priority_uid_filter(void __user **user_info) { }
 """
 
 BAKA_PROTOS = """
 /* --- Swiftz: BakaSU app-string parsers (no-op on 4.9) --- */
 void susfs_parse_priority_app_strings(void);
 void susfs_parse_sus_path_app_strings(void);
+void susfs_set_sus_path_uid_filter(void __user **user_info);
+void susfs_set_priority_uid_filter(void __user **user_info);
+"""
+
+BAKA_CMDS = """
+/* --- Swiftz: BakaSU cmd ids for the UID filter (no-op on 4.9 v2.3.0) --- */
+#define CMD_SUSFS_SET_SUS_PATH_UID_FILTER 0x55554
+#define CMD_SUSFS_SET_PRIORITY_UID_FILTER 0x60030
 """
 
 
@@ -162,6 +175,7 @@ def is_ksu_if_line(l):
     elif s.startswith("ifndef "):
         tok = s[7:].strip()
     else:
+        # if / if defined(...) / if !defined(...)
         tok = s[2:].strip()
         tok = tok.lstrip("!").strip()
         if tok.startswith("defined"):
@@ -309,6 +323,7 @@ def fixup_cmdline():
 
 
 def add_baka_stubs():
+    # Definitions in fs/susfs.c
     p = Path("fs/susfs.c")
     if p.exists():
         s = p.read_text()
@@ -316,9 +331,10 @@ def add_baka_stubs():
             print("susfs.c: baka stubs already present")
         else:
             p.write_text(s.rstrip() + "\n" + BAKA_STUBS)
-            print("susfs.c: BakaSU app-string parser stubs added")
+            print("susfs.c: BakaSU stubs added (parsers + uid-filter setters)")
     else:
         print("susfs.c: missing, skipped")
+    # Prototypes in include/linux/susfs.h
     h = Path("include/linux/susfs.h")
     if h.exists():
         t = h.read_text()
@@ -331,9 +347,25 @@ def add_baka_stubs():
             else:
                 t = t.rstrip() + "\n" + BAKA_PROTOS
             h.write_text(t)
-            print("susfs.h: BakaSU app-string parser prototypes added")
+            print("susfs.h: BakaSU prototypes added")
     else:
         print("susfs.h: missing, skipped")
+    # CMD ids in include/linux/susfs_def.h (BakaSU dispatch.c uses them)
+    d = Path("include/linux/susfs_def.h")
+    if d.exists():
+        t = d.read_text()
+        if "CMD_SUSFS_SET_PRIORITY_UID_FILTER" in t:
+            print("susfs_def.h: baka cmd ids already present")
+        else:
+            idx = t.rfind("#endif")
+            if idx >= 0:
+                t = t[:idx] + BAKA_CMDS + "\n" + t[idx:]
+            else:
+                t = t.rstrip() + "\n" + BAKA_CMDS
+            d.write_text(t)
+            print("susfs_def.h: BakaSU UID filter cmd ids added")
+    else:
+        print("susfs_def.h: missing, skipped")
 
 
 def fixup_workflow():
