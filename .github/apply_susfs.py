@@ -15,7 +15,8 @@ Ginagawa nito (lahat sa build tree, walang naka-commit na edit):
        one the patch expects; written clean with the SUSFS hook.
      - fs/susfs.c + include/linux/susfs.h + include/linux/susfs_def.h:
        no-op stubs, prototypes and cmd ids for the BakaSU-only symbols
-       (app-string parsers, UID filter setters + their CMD_* defines).
+       (app-string parsers, UID filter setters + CMD_* defines, and the
+       SELinux hide helpers susfs_add_sus_avd_allowed_by_type/susfs_add_sus_type).
   5. Kung may reject: listahan + exit 1.
 """
 import re
@@ -102,13 +103,17 @@ fs_initcall(proc_cmdline_init);
 BAKA_STUBS = """
 /* --- Swiftz: BakaSU compatibility stubs ---
  * BakaSU (2026) calls newer SUSFS symbols: the two app-string parsers
- * (throne_tracker.c) and the UID-filter setters (dispatch.c). They exist
- * upstream only after the 4.9 backport (v2.3.0), so on 4.9 they are no-ops.
+ * (throne_tracker.c), the UID-filter setters (dispatch.c) and the
+ * SELinux hide helpers (selinux/sepolicy.c). They exist upstream only
+ * after the 4.9 backport (v2.3.0), so on 4.9 they are no-ops.
  */
 void susfs_parse_priority_app_strings(void) { }
 void susfs_parse_sus_path_app_strings(void) { }
 void susfs_set_sus_path_uid_filter(void __user **user_info) { }
 void susfs_set_priority_uid_filter(void __user **user_info) { }
+int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type,
+                                      u32 orig_avd_allowed) { return 0; }
+int susfs_add_sus_type(const char *secctx, u32 type_value) { return 0; }
 """
 
 BAKA_PROTOS = """
@@ -117,6 +122,9 @@ void susfs_parse_priority_app_strings(void);
 void susfs_parse_sus_path_app_strings(void);
 void susfs_set_sus_path_uid_filter(void __user **user_info);
 void susfs_set_priority_uid_filter(void __user **user_info);
+int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type,
+                                      u32 orig_avd_allowed);
+int susfs_add_sus_type(const char *secctx, u32 type_value);
 """
 
 BAKA_CMDS = """
@@ -175,7 +183,6 @@ def is_ksu_if_line(l):
     elif s.startswith("ifndef "):
         tok = s[7:].strip()
     else:
-        # if / if defined(...) / if !defined(...)
         tok = s[2:].strip()
         tok = tok.lstrip("!").strip()
         if tok.startswith("defined"):
@@ -331,7 +338,7 @@ def add_baka_stubs():
             print("susfs.c: baka stubs already present")
         else:
             p.write_text(s.rstrip() + "\n" + BAKA_STUBS)
-            print("susfs.c: BakaSU stubs added (parsers + uid-filter setters)")
+            print("susfs.c: BakaSU stubs added (parsers + uid-filter + selinux)")
     else:
         print("susfs.c: missing, skipped")
     # Prototypes in include/linux/susfs.h
