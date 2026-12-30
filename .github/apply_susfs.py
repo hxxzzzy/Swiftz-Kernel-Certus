@@ -3,23 +3,18 @@
 
 Patakbuhin sa root ng kernel tree:  python3 .github/apply_susfs.py
 
-Ginagawa nito (walang naka-commit na edit, lahat sa build tree):
-  1. Defconfig: CONFIG_KSU_MANUAL_HOOK=y -> off, dagdag ang CONFIG_KSU_SUSFS=y
-     + mga feature flag.
+Ginagawa nito (lahat sa build tree, walang naka-commit na edit):
+  1. Defconfig: CONFIG_KSU_MANUAL_HOOK -> off, dagdag CONFIG_KSU_SUSFS=y
+     at ang mga feature flag.
   2. Binubura ang lumang CONFIG_KSU block na inilagay ng apply_hooks.py sa
      7 patched files bago i-apply ang SUSFS patch.
-  3. Dinodownload ang SUSFS 4.9-v2 (pinned commit) at ina-apply ang patch:
-     patch -p1 --forward --fuzz=3
-  4. Post-fix para sa Swiftz tree + BakaSU:
-     - ksu_su_compat_enabled -> static_key_true + static_branch_unlikely
-       sa fs/exec.c, fs/open.c, fs/stat.c
-     - fs/proc/cmdline.c: ang vendor file ay iba sa expected; isinusulat
-       muli nang malinis na may tamang SUSFS_SPOOF_CMDLINE hook
-     - fs/susfs.c: idinadagdag ang no-op stubs ng
-       susfs_parse_priority_app_strings() at
-       susfs_parse_sus_path_app_strings() na tinatawag ng BakaSU
-       throne_tracker.c (wala pa sa v2.3.0 4.9 backport)
-  5. Kung may reject sa patch: ilalabas ang listahan at mag-eexit 1.
+  3. Dinodownload ang SUSFS 4.9-v2 (pinned commit) at ina-apply ang patch.
+  4. Post-fix:
+     - ksu_su_compat_enabled -> static_key_true (BakaSU uses static key).
+     - fs/proc/cmdline.c: written clean with the SUSFS cmdline spoof hook.
+     - fs/susfs.c + include/linux/susfs.h: no-op stubs and prototypes for
+       the two app-string parsers BakaSU throne_tracker.c calls.
+  5. Kung may reject: listahan + exit 1.
 """
 import re
 import subprocess
@@ -59,10 +54,11 @@ CONFIG_KSU_SUSFS_SUS_MAP=y
 CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
 """
 
-CMDLINE_C = r'''#include <linux/fs.h>
+CMDLINE_C = """#include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
+#include <linux/jump_label.h>
 
 #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
 extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;
@@ -72,44 +68,48 @@ extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
 static int cmdline_proc_show(struct seq_file *m, void *v)
 {
 #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-	if (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
-		susfs_spoof_cmdline_or_bootconfig(m);
-		return 0;
-	}
+\tif (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
+\t\tsusfs_spoof_cmdline_or_bootconfig(m);
+\t\treturn 0;
+\t}
 #endif
-	seq_printf(m, "%s\n", saved_command_line);
-	return 0;
+\tseq_printf(m, "%s\\n", saved_command_line);
+\treturn 0;
 }
 
 static int cmdline_proc_open(struct inode *inode, struct file *file)
 {
-	return single_open(file, cmdline_proc_show, NULL);
+\treturn single_open(file, cmdline_proc_show, NULL);
 }
 
 static const struct file_operations cmdline_proc_fops = {
-	.open		= cmdline_proc_open,
-	.read		= seq_read,
-	.llseek		= seq_lseek,
-	.release	= single_release,
+\t.open\t\t= cmdline_proc_open,
+\t.read\t\t= seq_read,
+\t.llseek\t\t= seq_lseek,
+\t.release\t= single_release,
 };
 
 static int __init proc_cmdline_init(void)
 {
-	proc_create("cmdline", 0, NULL, &cmdline_proc_fops);
-	return 0;
+\tproc_create("cmdline", 0, NULL, &cmdline_proc_fops);
+\treturn 0;
 }
 fs_initcall(proc_cmdline_init);
-'''
+"""
 
 BAKA_STUBS = """
 /* --- Swiftz: BakaSU compatibility stubs ---
- * BakaSU's throne_tracker.c calls these UID-filter app-string parsers.
- * They arrived in SILFS upstream after the 4.9 backport (v2.3.0), so on
- * 4.9 they are no-ops. The sus path / priority uid filter still works
- * for the per-uid bitmap path without app package names.
+ * BakaSU throne_tracker.c calls these app-string parsers. They exist
+ * upstream only after the 4.9 backport, so on 4.9 v2.3.0 they are no-ops.
  */
 void susfs_parse_priority_app_strings(void) { }
 void susfs_parse_sus_path_app_strings(void) { }
+"""
+
+BAKA_PROTOS = """
+/* --- Swiftz: BakaSU app-string parsers (no-op on 4.9) --- */
+void susfs_parse_priority_app_strings(void);
+void susfs_parse_sus_path_app_strings(void);
 """
 
 
@@ -150,6 +150,41 @@ def patch_defconfig():
     print("defconfig: KSU_SUSFS=y, KSU_MANUAL_HOOK off")
 
 
+def is_ksu_if_line(l):
+    s = l.strip()
+    if not s.startswith("#"):
+        return False
+    s = s[1:].strip()
+    if not (s.startswith("ifdef") or s.startswith("ifndef") or s.startswith("if")):
+        return False
+    if s.startswith("ifdef "):
+        tok = s[6:].strip()
+    elif s.startswith("ifndef "):
+        tok = s[7:].strip()
+    else:
+        tok = s[2:].strip()
+        tok = tok.lstrip("!").strip()
+        if tok.startswith("defined"):
+            tok = tok[7:].strip()
+        tok = tok.lstrip("(").strip()
+    return tok.startswith("CONFIG_KSU")
+
+
+def is_any_if_line(l):
+    s = l.strip()
+    if not s.startswith("#"):
+        return False
+    s = s[1:].strip()
+    return (s.startswith("ifdef ") or s.startswith("ifndef ")
+            or s.startswith("if ") or s.startswith("if(")
+            or s == "if")
+
+
+def is_endif_line(l):
+    s = l.strip()
+    return s.startswith("#") and s[1:].strip().startswith("endif")
+
+
 def strip_ksu_blocks(s):
     lines = s.splitlines(True)
     out = []
@@ -157,16 +192,12 @@ def strip_ksu_blocks(s):
     removed = 0
     while i < len(lines):
         l = lines[i]
-        is_ksu_if = (
-            re.match(r'^[ \\t]*#[ \\t]*(?:ifdef|ifndef)[ \\t]+CONFIG_KSU\\w*', l)
-            or re.match(r'^[ \\t]*#[ \\t]*if[ \\t]+(?:defined\\()?CONFIG_KSU\\w*', l)
-        )
-        if is_ksu_if:
+        if is_ksu_if_line(l):
             depth = 0
             while i < len(lines):
-                if re.match(r'^[ \\t]*#[ \\t]*if', lines[i]):
+                if is_any_if_line(lines[i]):
                     depth += 1
-                elif re.match(r'^[ \\t]*#[ \\t]*endif', lines[i]):
+                elif is_endif_line(lines[i]):
                     depth -= 1
                     if depth == 0:
                         i += 1
@@ -213,9 +244,7 @@ def fixup_namei_pre():
     if anchor not in s:
         print("namei: anchor not found; patch rejects will show what to fix")
         return
-    add = ("\\n#ifdef CONFIG_KSU_SUSFS\\n"
-           "#include <linux/susfs_def.h>\\n"
-           "#endif\\n")
+    add = "\n#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n"
     s = s.replace(anchor, anchor + add, 1)
     p.write_text(s)
     print("namei: susfs_def include inserted (no tracepoint block)")
@@ -256,7 +285,7 @@ def fixup_su_compat_key():
             continue
         s = s.replace(
             "extern bool ksu_su_compat_enabled __read_mostly;",
-            "#include <linux/jump_label.h>\\n"
+            "#include <linux/jump_label.h>\n"
             "extern struct static_key_true ksu_su_compat_enabled;",
         )
         s = s.replace(
@@ -271,8 +300,6 @@ def fixup_su_compat_key():
 
 
 def fixup_cmdline():
-    """Vendor cmdline.c is much simpler than the upstream one the patch
-    expects; fuzz landed the hunk in the wrong place. Write a clean file."""
     p = Path("fs/proc/cmdline.c")
     if not p.exists():
         print("cmdline: missing, skipped")
@@ -283,16 +310,30 @@ def fixup_cmdline():
 
 def add_baka_stubs():
     p = Path("fs/susfs.c")
-    if not p.exists():
+    if p.exists():
+        s = p.read_text()
+        if "susfs_parse_priority_app_strings" in s:
+            print("susfs.c: baka stubs already present")
+        else:
+            p.write_text(s.rstrip() + "\n" + BAKA_STUBS)
+            print("susfs.c: BakaSU app-string parser stubs added")
+    else:
         print("susfs.c: missing, skipped")
-        return
-    s = p.read_text()
-    if "susfs_parse_priority_app_strings" in s:
-        print("susfs.c: baka stubs already present")
-        return
-    s = s.rstrip() + "\\n" + BAKA_STUBS
-    p.write_text(s)
-    print("susfs.c: BakaSU app-string parser stubs added")
+    h = Path("include/linux/susfs.h")
+    if h.exists():
+        t = h.read_text()
+        if "susfs_parse_priority_app_strings" in t:
+            print("susfs.h: baka prototypes already present")
+        else:
+            idx = t.rfind("#endif")
+            if idx >= 0:
+                t = t[:idx] + BAKA_PROTOS + "\n" + t[idx:]
+            else:
+                t = t.rstrip() + "\n" + BAKA_PROTOS
+            h.write_text(t)
+            print("susfs.h: BakaSU app-string parser prototypes added")
+    else:
+        print("susfs.h: missing, skipped")
 
 
 def fixup_workflow():
