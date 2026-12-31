@@ -163,7 +163,7 @@ jobs:
           CONFIG_KSU_MANUAL_HOOK=y
           CONFIG_KALLSYMS=y
           CONFIG_KALLSYMS_ALL=y
-          CONFIG_LOCALVERSION="-Swiftz-certus-SUSFS-OC"
+          CONFIG_LOCALVERSION="-Swiftz-certus"
           CONFIG_KSU_FULL_NAME_FORMAT="Swiftz-%KSU_VERSION%-%COMMIT_SHA%"
           EOF
 
