@@ -1,7 +1,7 @@
 # Swiftz Kernel - certus (Redmi 6)
 # Credits: Cal (hxxzzzy), Claude, Gemini, ReSukiSU/BakaSU, kdrag0n
 name: Build Swiftz Kernel+SUSFS (certus, 4.9.337)
-run-name: Swiftz certus 4.9.337 (${{ inputs.variant }})
+run-name: Swiftz certus SUSFS + OC4.9.337 (${{ inputs.variant }})
 on:
   workflow_dispatch:
     inputs:
@@ -153,7 +153,7 @@ jobs:
           CONFIG_KSU_SUSFS=y
           CONFIG_KALLSYMS=y
           CONFIG_KALLSYMS_ALL=y
-          CONFIG_LOCALVERSION="-Swiftz-certus"
+          CONFIG_LOCALVERSION="-Swiftz-certus-SUSFS-OC"
           CONFIG_KSU_FULL_NAME_FORMAT="Swiftz-%KSU_VERSION%-%COMMIT_SHA%"
           EOF
 
