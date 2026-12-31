@@ -15,9 +15,11 @@ Sections:
   4. MTK GED KPI: pin -DMTK_GED_KPI / -DGED_KPI_CPU_BOOST /
      -DGED_KPI_MET_DEBUG for mt6765.
   5. CAKE qdisc: fetch sch_cake.c + cobalt_compat.h from dtaht/sch_cake
-     (pinned commit), patch it for in-tree build, wire into Kconfig/Makefile.
-  6. Overclock: CPU top OPP C65 segment L 2501 MHz / LL 1901 MHz with top
-     two OPPs +6.25 mV; GPU SEG2/3/4 top 900 MHz at 900 mV.
+     (pinned commit), patch the include for in-tree build, add the CAKE
+     UAPI enums to include/uapi/linux/pkt_sched.h, wire into Kconfig/Makefile.
+  6. Overclock: CPU cluster L/LL top OPP on the C65 segment -> 2501 / 1901 MHz
+     with +6.25 mV on the top two OPPs (112500/107500), GPU SEG2/3/4 top OPP
+     -> 900 MHz @ 900 mV. 400 MHz OPP untouched, no undervolt.
   7. Print the ROM-side items that are NOT kernel switches (SF backpressure).
 
 Exit non-zero if a pattern is missing so a broken tree fails the build.
@@ -34,12 +36,134 @@ GED_MAKEFILE = Path("drivers/misc/mediatek/gpu/ged/Makefile")
 SCH_DIR = Path("net/sched")
 SCH_KCONFIG = Path("net/sched/Kconfig")
 SCH_MAKEFILE = Path("net/sched/Makefile")
+PKT_SCHED_UAPI = Path("include/uapi/linux/pkt_sched.h")
 CPU_OPP = Path("drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6765/mtk_cpufreq_opp_table.h")
 GPU_OPP = Path("drivers/misc/mediatek/base/power/mt6765/mtk_gpufreq_core.h")
 
 CAKE_REPO = "https://raw.githubusercontent.com/dtaht/sch_cake"
 CAKE_COMMIT = "53ff94d4b58071307084d47a7937afbe71e40070"
 CAKE_FILES = ["sch_cake.c", "cobalt_compat.h"]
+
+CAKE_UAPI_MARK = "/* --- Swiftz: CAKE UAPI (from dtaht/sch_cake) --- */"
+CAKE_UAPI = """
+/* --- Swiftz: CAKE UAPI (from dtaht/sch_cake) --- */
+#ifndef __SWIFTZ_CAKE_UAPI
+#define __SWIFTZ_CAKE_UAPI
+/* CAKE */
+enum {
+	TCA_CAKE_UNSPEC,
+	TCA_CAKE_PAD,
+	TCA_CAKE_BASE_RATE64,
+	TCA_CAKE_DIFFSERV_MODE,
+	TCA_CAKE_ATM,
+	TCA_CAKE_FLOW_MODE,
+	TCA_CAKE_OVERHEAD,
+	TCA_CAKE_RTT,
+	TCA_CAKE_TARGET,
+	TCA_CAKE_AUTORATE,
+	TCA_CAKE_MEMORY,
+	TCA_CAKE_NAT,
+	TCA_CAKE_RAW,
+	TCA_CAKE_WASH,
+	TCA_CAKE_MPU,
+	TCA_CAKE_INGRESS,
+	TCA_CAKE_ACK_FILTER,
+	TCA_CAKE_SPLIT_GSO,
+	TCA_CAKE_FWMARK,
+	__TCA_CAKE_MAX
+};
+#define TCA_CAKE_MAX	(__TCA_CAKE_MAX - 1)
+
+enum {
+	__TCA_CAKE_STATS_INVALID,
+	TCA_CAKE_STATS_PAD,
+	TCA_CAKE_STATS_CAPACITY_ESTIMATE64,
+	TCA_CAKE_STATS_MEMORY_LIMIT,
+	TCA_CAKE_STATS_MEMORY_USED,
+	TCA_CAKE_STATS_AVG_NETOFF,
+	TCA_CAKE_STATS_MIN_NETLEN,
+	TCA_CAKE_STATS_MAX_NETLEN,
+	TCA_CAKE_STATS_MIN_ADJLEN,
+	TCA_CAKE_STATS_MAX_ADJLEN,
+	TCA_CAKE_STATS_TIN_STATS,
+	TCA_CAKE_STATS_DEFICIT,
+	TCA_CAKE_STATS_COBALT_COUNT,
+	TCA_CAKE_STATS_DROPPING,
+	TCA_CAKE_STATS_DROP_NEXT_US,
+	TCA_CAKE_STATS_P_DROP,
+	TCA_CAKE_STATS_BLUE_TIMER_US,
+	__TCA_CAKE_STATS_MAX
+};
+#define TCA_CAKE_STATS_MAX (__TCA_CAKE_STATS_MAX - 1)
+
+enum {
+	__TCA_CAKE_TIN_STATS_INVALID,
+	TCA_CAKE_TIN_STATS_PAD,
+	TCA_CAKE_TIN_STATS_SENT_PACKETS,
+	TCA_CAKE_TIN_STATS_SENT_BYTES64,
+	TCA_CAKE_TIN_STATS_DROPPED_PACKETS,
+	TCA_CAKE_TIN_STATS_DROPPED_BYTES64,
+	TCA_CAKE_TIN_STATS_ACKS_DROPPED_PACKETS,
+	TCA_CAKE_TIN_STATS_ACKS_DROPPED_BYTES64,
+	TCA_CAKE_TIN_STATS_ECN_MARKED_PACKETS,
+	TCA_CAKE_TIN_STATS_ECN_MARKED_BYTES64,
+	TCA_CAKE_TIN_STATS_BACKLOG_PACKETS,
+	TCA_CAKE_TIN_STATS_BACKLOG_BYTES,
+	TCA_CAKE_TIN_STATS_THRESHOLD_RATE64,
+	TCA_CAKE_TIN_STATS_TARGET_US,
+	TCA_CAKE_TIN_STATS_INTERVAL_US,
+	TCA_CAKE_TIN_STATS_WAY_INDIRECT_HITS,
+	TCA_CAKE_TIN_STATS_WAY_MISSES,
+	TCA_CAKE_TIN_STATS_WAY_COLLISIONS,
+	TCA_CAKE_TIN_STATS_PEAK_DELAY_US,
+	TCA_CAKE_TIN_STATS_AVG_DELAY_US,
+	TCA_CAKE_TIN_STATS_BASE_DELAY_US,
+	TCA_CAKE_TIN_STATS_SPARSE_FLOWS,
+	TCA_CAKE_TIN_STATS_BULK_FLOWS,
+	TCA_CAKE_TIN_STATS_UNRESPONSIVE_FLOWS,
+	TCA_CAKE_TIN_STATS_MAX_SKBLEN,
+	TCA_CAKE_TIN_STATS_FLOW_QUANTUM,
+	__TCA_CAKE_TIN_STATS_MAX
+};
+#define TCA_CAKE_TIN_STATS_MAX (__TCA_CAKE_TIN_STATS_MAX - 1)
+#define TC_CAKE_MAX_TINS (8)
+
+enum {
+	CAKE_FLOW_NONE = 0,
+	CAKE_FLOW_SRC_IP,
+	CAKE_FLOW_DST_IP,
+	CAKE_FLOW_HOSTS,
+	CAKE_FLOW_FLOWS,
+	CAKE_FLOW_DUAL_SRC,
+	CAKE_FLOW_DUAL_DST,
+	CAKE_FLOW_TRIPLE,
+	CAKE_FLOW_MAX,
+};
+
+enum {
+	CAKE_DIFFSERV_DIFFSERV3 = 0,
+	CAKE_DIFFSERV_DIFFSERV4,
+	CAKE_DIFFSERV_DIFFSERV8,
+	CAKE_DIFFSERV_BESTEFFORT,
+	CAKE_DIFFSERV_PRECEDENCE,
+	CAKE_DIFFSERV_MAX
+};
+
+enum {
+	CAKE_ACK_NONE = 0,
+	CAKE_ACK_FILTER,
+	CAKE_ACK_AGGRESSIVE,
+	CAKE_ACK_MAX
+};
+
+enum {
+	CAKE_ATM_NONE = 0,
+	CAKE_ATM_ATM,
+	CAKE_ATM_PTM,
+	CAKE_ATM_MAX
+};
+#endif
+"""
 
 MARK = "# --- Swiftz: capability + low-RAM quick wins ---"
 BLOCK = MARK + """
@@ -156,6 +280,23 @@ def patch_ged_kpi():
     print("ged: MTK_GED_KPI / GED_KPI_CPU_BOOST / GED_KPI_MET_DEBUG pinned on")
 
 
+def inject_cake_uapi():
+    """Add the CAKE UAPI enums (TCA_CAKE_*, CAKE_*) to the kernel uapi header."""
+    if not PKT_SCHED_UAPI.exists():
+        fail("cake: %s not found" % PKT_SCHED_UAPI)
+    t = PKT_SCHED_UAPI.read_text()
+    if "TCA_CAKE_MAX" in t or CAKE_UAPI_MARK in t:
+        print("cake: UAPI header already has CAKE")
+        return
+    end = t.rstrip()
+    if not end.endswith("#endif"):
+        fail("cake: uapi pkt_sched.h does not end with #endif")
+    end = end[:-len("#endif")].rstrip()
+    t = end + "\n\n" + CAKE_UAPI.strip() + "\n\n#endif\n"
+    PKT_SCHED_UAPI.write_text(t)
+    print("cake: CAKE UAPI block added to include/uapi/linux/pkt_sched.h")
+
+
 def install_cake():
     """Fetch out-of-tree CAKE (supports pre-4.19) and wire into net/sched."""
     if not SCH_DIR.exists():
@@ -163,6 +304,7 @@ def install_cake():
     target = SCH_DIR / "sch_cake.c"
     if target.exists() and "CONFIG_NET_SCH_CAKE" in SCH_KCONFIG.read_text():
         print("cake: already installed")
+        inject_cake_uapi()
         return
     for name in CAKE_FILES:
         url = "%s/%s/%s" % (CAKE_REPO, CAKE_COMMIT, name)
@@ -179,6 +321,7 @@ def install_cake():
         else:
             (SCH_DIR / name).write_bytes(data)
         print("cake: fetched", name, len(data), "bytes")
+    inject_cake_uapi()
     k = SCH_KCONFIG.read_text()
     if "config NET_SCH_CAKE" not in k:
         block = '\nconfig NET_SCH_CAKE\n\ttristate "Common Applications Kept Enhanced (CAKE)"\n\tdepends on NET_SCHED\n\thelp\n\t  Say Y here to use the CAKE queue management algorithm.\n\t  If unsure, say N.\n\n'
@@ -196,12 +339,11 @@ def install_cake():
 
 
 def patch_oc():
-    """Overclock for MT6762/6765, with voltage tuned to the frequency.
+    """Overclock for MT6762/6765, reusing the same voltage for the new OPPs.
 
     CPU (C65 segment = CPU_LEVEL_3 default): cluster L top 2301 -> 2501 MHz,
-    cluster LL top 1800 -> 1901 MHz (same as vendor SB segment).
-    Top two OPPs get one PMIC step more voltage (+6.25 mV) so the frequency
-    is held: 111875 -> 112500 and 106875 -> 107500, on both L and LL.
+    cluster LL top 1800 -> 1901 MHz (same as vendor SB segment, top voltage
+    111875 = 1118.75 mV, unchanged).
     GPU: SEG2/SEG3/SEG4 top 650/680/730 -> 900 MHz at 90000 = 900 mV
     (the vendor's own reference voltage for the 900 MHz GPU_ACT_REF_FREQ;
     730 MHz was at 800 mV, so this is +100 mV for +170 MHz).
@@ -212,75 +354,4 @@ def patch_oc():
         s = CPU_OPP.read_text()
         changed = False
         repls = [
-            (r"(#define\s+CPU_DVFS_FREQ0_L_C65\s+)2301000(\s*/\*\s*KHz\s*\*/)", r"\g<1>2501000\g<2>"),
-            (r"(#define\s+CPU_DVFS_FREQ0_LL_C65\s+)1800000(\s*/\*\s*KHz\s*\*/)", r"\g<1>1901000\g<2>"),
-        ]
-        for pat, rep in repls:
-            new_s, n = re.subn(pat, rep, s, count=1)
-            if n == 1 and new_s != s:
-                s = new_s
-                changed = True
-        # Overvolt: the vendor's own voltage for 2501/1901 MHz (SB segment)
-        # is 111875 / 106875. Add one PMIC step (+6.25 mV) on top so the new
-        # top frequencies hold under load without throttling.
-        ov = [
-            (r"(#define\s+CPU_DVFS_VOLT0_VPROC_L_C65\s+)111875\b", r"\g<1>112500"),
-            (r"(#define\s+CPU_DVFS_VOLT0_VPROC_LL_C65\s+)111875\b", r"\g<1>112500"),
-            (r"(#define\s+CPU_DVFS_VOLT1_VPROC_L_C65\s+)106875\b", r"\g<1>107500"),
-            (r"(#define\s+CPU_DVFS_VOLT1_VPROC_LL_C65\s+)106875\b", r"\g<1>107500"),
-        ]
-        for pat, rep in ov:
-            new_s, n = re.subn(pat, rep, s, count=1)
-            if n == 1 and new_s != s:
-                s = new_s
-                changed = True
-        if changed:
-            CPU_OPP.write_text(s)
-            print("oc: C65 cpu top OPP -> 2501 / 1901 MHz, top2 volts +6.25 mV (112500/107500)")
-        else:
-            print("oc: cpu top OPP already raised or pattern absent")
-    if not GPU_OPP.exists():
-        print("oc: gpu opp header missing, skipped")
-    else:
-        s = GPU_OPP.read_text()
-        changed = False
-        for i in (2, 3, 4):
-            new_s, n = re.subn(
-                r"(#define\s+SEG%d_GPU_DVFS_FREQ0\s*\()\s*\d+\s*(\))" % i,
-                r"\g<1>900000\g<2>", s, count=1)
-            if n == 1 and new_s != s:
-                s = new_s
-                changed = True
-            new_s, n2 = re.subn(
-                r"(#define\s+SEG%d_GPU_DVFS_VOLT0\s*\()\s*\d+\s*(\))" % i,
-                r"\g<1>90000\g<2>", s, count=1)
-            if n2 == 1 and new_s != s:
-                s = new_s
-                changed = True
-        if changed:
-            GPU_OPP.write_text(s)
-            print("oc: GPU SEG2/3/4 top OPP -> 900 MHz @ 900 mV")
-        else:
-            print("oc: GPU top OPP already raised or pattern absent")
-
-
-def print_rom_notes():
-    print("""
-NOTE — not kernel switches (ROM-side, set in the device tree / build.prop):
-  - SF GL backpressure:  debug.sf.enable_gl_backpressure=0
-  - SF HWC backpressure: SurfaceFlinger/HWC HAL side, not a kernel config
-  - rotation pref hint:  perf HAL / MTK framework, not in this kernel
-  Kernel-side GED knobs that exist (module_param, tunable at runtime):
-    is_GED_KPI_enabled, enable_cpu_boost, enable_gpu_boost, gx_game_mode
-""")
-
-
-if __name__ == "__main__":
-    patch_defconfig()
-    patch_zram()
-    patch_workflow()
-    patch_ged_kpi()
-    install_cake()
-    patch_oc()
-    print_rom_notes()
-    print("ALL QUICK WINS APPLIED")
+            (r"(#define\s+CPU_DVFS_FREQ0_L_C65\s+)
