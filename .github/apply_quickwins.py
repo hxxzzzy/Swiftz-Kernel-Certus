@@ -31,6 +31,7 @@ ATM = Path("drivers/misc/mediatek/thermal/common/coolers/mtk_cooler_atm.c")
 HYBRID = Path("drivers/misc/mediatek/base/power/cpufreq_v1/src/mtk_cpufreq_hybrid.c")
 PLATFORM_H = Path("drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6765/mtk_cpufreq_platform.h")
 CPUFREQ_MAIN = Path("drivers/misc/mediatek/base/power/cpufreq_v1/src/mtk_cpufreq_main.c")
+PLATFORM_C = Path("drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6765/mtk_cpufreq_platform.c")
 CPUFREQ_CORE = Path("drivers/cpufreq/cpufreq.c")
 SCHEDPLUS = Path("kernel/sched/cpufreq_schedplus.c")
 # (big cluster MHz, little cluster MHz) per chip segment (picked by efuse).
@@ -49,6 +50,9 @@ THROTTLE_TEMP = 95000   # milli-degC; adaptive throttling starts here
 CPU_DVFS_IN_KERNEL = True
 VSRAM_OC_MARGIN = 2500   # vsram = vproc + 25 mV on overclocked steps
 MAX_VSRAM = 118750       # 1.1875 V (unit: 10 uV)
+# Only used when CPU_DVFS_IN_KERNEL. SSPM frequency hopping stopped at
+# 2126 MHz on the phone, so write the CPU PLL registers directly.
+CPU_PLL_DIRECT = True
 
 CAKE_REPO = "https://raw.githubusercontent.com/dtaht/sch_cake"
 CAKE_COMMIT = "53ff94d4b58071307084d47a7937afbe71e40070"
@@ -546,6 +550,25 @@ def patch_kernel_dvfs():
     print("dvfs: kernel CPU DVFS on, vproc max %d, vsram_proc max %d (x10 uV)"
           % (top_volt, MAX_VSRAM))
 
+def patch_cpu_pll():
+    text = PLATFORM_C.read_text()
+    if "Swiftz: direct PLL write" in text:
+        print("pll: direct write already applied")
+        return
+    text = sub_exact(
+        text, r"^(static void adjust_freq_hopping\(struct pll_ctrl_t \*pll_p, "
+        r"unsigned int dds\)\n\{\n)#ifdef CONFIG_MTK_FREQ_HOPPING\n"
+        r"\tmt_dfs_armpll\(pll_p->hopping_id, dds\);\n#endif\n",
+        r"\1"
+        "\t/* Swiftz: direct PLL write, as the non-hopping path does */\n"
+        "\tunsigned int val;\n\n"
+        "\tval = cpufreq_read(pll_p->armpll_addr) & ~(_BITMASK_(21:0));\n"
+        "\tval |= _GET_BITS_VAL_(21:0, dds);\n"
+        "\tcpufreq_write(pll_p->armpll_addr, val | _BIT_(31) /* CHG */);\n"
+        "\tudelay(PLL_SETTLE_TIME);\n", 1, "cpu pll write")
+    PLATFORM_C.write_text(text)
+    print("pll: CPU PLLs written directly (no SSPM hopping)")
+
 def patch_eem():
     s = EEM.read_text()
     if "SWIFTZ_EEM_OFFSET" in s:
@@ -624,12 +647,14 @@ def patch_gpu():
 
 def patch_oc():
     for path in (CPU_OPP, CPU_PV, HYBRID, EEM, ATM, PLATFORM_H,
-                 CPUFREQ_MAIN, CPUFREQ_CORE, SCHEDPLUS):
+                 CPUFREQ_MAIN, CPUFREQ_CORE, SCHEDPLUS, PLATFORM_C):
         if not path.exists():
             fail("oc: missing " + str(path))
     patch_cpu_tables()
     if CPU_DVFS_IN_KERNEL:
         patch_kernel_dvfs()
+        if CPU_PLL_DIRECT:
+            patch_cpu_pll()
     else:
         patch_hybrid()
     patch_eem()
